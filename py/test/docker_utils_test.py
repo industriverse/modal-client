@@ -201,3 +201,60 @@ def test_find_next_to_dockerfile_dockerignore_file():
         dockerignore_path.write_text("**/*")
 
         assert find_dockerignore_file(test_cwd / tmp_dir, dockerfile_path) == dockerignore_path
+
+
+@pytest.mark.usefixtures("tmp_cwd")
+def test_find_dockerignore_with_relative_dockerfile_path():
+    cwd = Path.cwd()
+    proj = cwd / "proj"
+    proj.mkdir()
+
+    rel_dockerfile = Path("proj/Dockerfile")
+    rel_dockerfile.write_text("FROM alpine\nCOPY . /app/\n")
+
+    specific_ignore = proj / "Dockerfile.dockerignore"
+    specific_ignore.write_text("*.secret\n")
+
+    # Finds <dockerfile>.dockerignore even when dockerfile_path is relative
+    assert find_dockerignore_file(cwd, rel_dockerfile) == specific_ignore
+    # Also works when context_directory itself is relative
+    assert find_dockerignore_file(Path("."), rel_dockerfile) == specific_ignore
+
+    # Root .dockerignore must not shadow proj/Dockerfile.dockerignore
+    root_ignore = cwd / ".dockerignore"
+    root_ignore.write_text("*.log\n")
+    assert find_dockerignore_file(cwd, rel_dockerfile) == specific_ignore
+
+    # Removing specific ignore falls back to proj/.dockerignore before root .dockerignore
+    specific_ignore.unlink()
+    sibling_ignore = proj / ".dockerignore"
+    sibling_ignore.write_text("*.tmp\n")
+    assert find_dockerignore_file(cwd, rel_dockerfile) == sibling_ignore
+
+    # Relative path pointing outside context_directory must still be rejected
+    sibling_ignore.unlink()
+    (cwd / "Dockerfile.dockerignore").write_text("*.out\n")
+    assert find_dockerignore_file(proj, Path("Dockerfile")) is None
+    assert find_dockerignore_file(proj, Path("proj/../Dockerfile")) is None
+
+
+@pytest.mark.usefixtures("tmp_cwd")
+def test_create_context_mount_respects_relative_dockerfile_dockerignore():
+    from modal._image import AUTO_DOCKERIGNORE, _create_context_mount_function
+    from modal.mount import _select_files
+
+    cwd = Path.cwd()
+    proj = cwd / "proj"
+    proj.mkdir()
+
+    rel_dockerfile = Path("proj/Dockerfile")
+    rel_dockerfile.write_text("FROM alpine\nCOPY . /app/\n")
+    (proj / "Dockerfile.dockerignore").write_text("*.secret\n")
+    (cwd / "app.py").write_text("print('ok')\n")
+    (cwd / "ignored.secret").write_text("top-secret\n")
+
+    mount = _create_context_mount_function(AUTO_DOCKERIGNORE, dockerfile_path=rel_dockerfile)(None)
+    assert mount is not None
+    selected = {str(remote) for _, remote in _select_files(mount._entries)}
+    assert "/app.py" in selected
+    assert "/ignored.secret" not in selected
